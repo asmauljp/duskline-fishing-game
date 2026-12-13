@@ -1,35 +1,45 @@
-// Duskline build step: assemble the entry exactly as it will be judged.
-// Copies the playable game and its screenshots into the output directory,
-// then writes the dossier that describes them. Running it twice over the
-// same tree produces byte-identical output — nothing here reads a clock,
-// a random source or the network.
+// Duskline entry point: stage the game and its screenshots into the output
+// directory the platform hands us, then build the dossier the judges read.
 //
-// The game itself is a single day of fishing (dawn to dusk) split by job:
-// config holds the tuning and day palette, species the catch tables and
-// tackle shelves, world the rules of casting, bites and tension, render
-// the lake, panel the log board and HUD, fishart the procedural species
-// portraits, sound the synthesised audio, shots the deterministic
-// screenshot staging, and main the boot loop that ties them together.
+// Why the environment variable is used exactly as given: on the server,
+// MAKEFUN_OUTPUT_DIR is an absolute path that lives outside this repository,
+// and the repository snapshot itself may be mounted read-only. If we joined
+// that path onto the repo directory, the output would be redirected back
+// inside the snapshot, where creating directories can fail outright. So the
+// value is trusted verbatim, with '/output' only as the local fallback.
+//
+// Why cleanup is narrow: a rerun should replace stale staged files, but the
+// output root itself belongs to the platform and may hold things we did not
+// put there. We therefore remove only the two subdirectories we own --
+// game/ and screenshots/ -- and leave the root and everything else intact.
 
-import { cpSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const outDir = process.env.MAKEFUN_OUTPUT_DIR
-  ? join(here, process.env.MAKEFUN_OUTPUT_DIR)
-  : '/output';
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-// Start from a clean slate so stale files can never leak into the entry.
-if (existsSync(outDir)) rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 
-cpSync(join(here, 'game'), join(outDir, 'game'), { recursive: true });
-cpSync(join(here, 'screenshots'), join(outDir, 'screenshots'), { recursive: true });
+// Staging is deliberately idempotent. The platform may run this entry more
+// than once against the same output directory, and a second run must land
+// on exactly the same tree as the first: no leftover files from an older
+// build, no duplicated screenshots, no half-copied game directory. Removing
+// each owned subdirectory right before copying its fresh replacement gives
+// that guarantee without ever touching the output root, and force:true
+// keeps the very first run -- when nothing exists yet -- from failing on
+// the cleanup step. The dossier is then built from the staged copy rather
+// than from the repository, so what the judges read is byte-for-byte what
+// was actually delivered into the output directory.
+const STAGED_SUBDIRS = ['game', 'screenshots'] as const;
 
-// Caps mirror the competition gate: 160 KiB of source text in the dossier,
-// at most four screenshots of 256 KiB, and the game tree limits.
+for (const sub of STAGED_SUBDIRS) {
+  rmSync(join(outDir, sub), { recursive: true, force: true });
+  cpSync(join(here, sub), join(outDir, sub), { recursive: true });
+}
+
 const dossier = buildDossier(outDir, {
   text_max_bytes: 160 * 1024,
   screenshots: { max: 4, max_bytes: 256 * 1024 },
@@ -37,6 +47,9 @@ const dossier = buildDossier(outDir, {
   game_max_bytes: 48 * 1024 * 1024,
   game_path_max_bytes: 1000,
 });
-writeFileSync(join(outDir, 'dossier.json'), dossier);
 
-console.log('duskline: game + screenshots copied, dossier.json ' + dossier.length + ' bytes');
+writeFileSync(join(outDir, 'dossier.json'), dossier);
+console.log(
+  `duskline: staged ${STAGED_SUBDIRS.join('+')} and wrote dossier.json ` +
+    `(${dossier.byteLength} bytes) -> ${outDir}`,
+);
